@@ -135,6 +135,41 @@ fn a_step_after_a_tripped_flush_does_not_move_resume_state() {
     assert!(d.path().join(COLLAPSE_STATE).exists());
 }
 
+/// the whole collapsed step at runtime: a forced-NaN window goes through the flush and then the end of the step;
+/// the cache bytes and resume_state.json are unchanged, and collapse_state.json records the step
+#[test]
+fn a_forced_nan_step_writes_neither_cache_nor_resume_state_and_records_the_collapse() {
+    let d = TempDir::new("whole-step");
+    let cache = d.path().join("layer_0.bin");
+    let resume = d.path().join(RESUME_STATE);
+    fs::write(&cache, b"weights-before").unwrap();
+    let resume_before = br#"{"step":299,"loss":2.100000,"lr":1.00e-4}"#;
+    fs::write(&resume, resume_before).unwrap();
+    let mut g = Guard::new();
+    let window = window_mean(f32::NAN, 2048);
+    let flushed =
+        commit_flush(&mut g, 300, window, cache_writer(&cache, b"weights-after")).unwrap();
+    assert_eq!(flushed, Some(Collapse::NonFinite));
+    let stepped = commit_step(&mut g, d.path(), 300, window, 1e-4).unwrap();
+    assert!(stepped.is_some());
+    assert_eq!(
+        fs::read(&cache).unwrap(),
+        b"weights-before",
+        "the cache bytes changed"
+    );
+    assert_eq!(
+        fs::read(&resume).unwrap(),
+        resume_before,
+        "resume_state.json changed"
+    );
+    let rec =
+        fs::read_to_string(d.path().join(COLLAPSE_STATE)).expect("collapse_state.json written");
+    assert!(
+        rec.contains("\"step\":300") && rec.contains("\"status\":\"COLLAPSED\""),
+        "{rec}"
+    );
+}
+
 #[test]
 fn a_healthy_step_writes_resume_state() {
     let d = TempDir::new("step-ok");
