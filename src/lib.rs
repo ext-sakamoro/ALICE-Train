@@ -86,6 +86,7 @@ pub mod activation;
 pub mod backward;
 pub mod blas;
 pub mod checkpoint;
+pub mod collapse_guard;
 pub mod dataloader;
 pub mod deltanet;
 pub mod distill;
