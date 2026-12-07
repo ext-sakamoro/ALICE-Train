@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+- `train-qat-qwen35`: 崩壊 (loss が NaN / Inf、または step 200 より後で 15 を超える) の判定を重みの書き込みより先に行う 以前は蓄積が満ちた sample で FP32 キャッシュに重みを書き戻した後に step 単位の判定が走り、崩壊した step の更新が disk に残った (「書き戻しません」の表示と食い違っていた) 蓄積窓の loss を `collapse_guard::commit_flush` が先に判定し、崩壊なら SGD もキャッシュ書き込みもしない preload の 2.5 h checkpoint と終了時の書き戻しも崩壊後は書かない 閾値は `collapse_guard::loss_collapse` の 1 箇所で、step 単位の判定も同じ関数を呼ぶ (値は変えていない)
+- `train-qat-qwen35`: 崩壊した step を `resume_state.json` に書かない 以前は崩壊した step 番号を書き、再起動はそこから続いた 崩壊は `collapse_state.json` に記録し、`resume_state.json` は最後の正常な step のまま 起動時に `collapse_state.json` が `resume_state.json` より新しければその旨を表示する 試験 `tests/collapse_guard_order.rs`
+
 ### Security
 - `.pth` は `alice_zip::pkzip` (上限付きの PKZIP reader) で読む: 格納 (stored) の entry は archive の内に在ることと CRC-32 を検査して複製せずに読み、圧縮された entry は 1 本 256 MiB、archive の圧縮 entry の宣言長の和は 1 GiB まで (和は開く時に判定) 宣言長より伸びる・足りない entry、2 つの entry が同じ byte を覆う archive、同名の entry、暗号化は拒む 自前の上限付き読み (`read_entry_bounded`) と依存 `zip` を外した (`zip` は試験の archive を書く dev-dependency に残す)
 - `.pth` の ZIP の entry は上限までしか読まない: 格納 (stored、`torch.save` の形) は格納された長さ、圧縮された entry は 256 MiB まで archive が宣言する長さは信じず、上限を超える宣言は読む前に拒み、読み取りも上限 + 1 byte で止める (宣言の長さで確保しない) 以前は宣言の長さで確保して上限なしに読んだ (小さな `.pth` が任意の大きさに伸びた) 試験 `tests/pth_expansion_limits.rs`

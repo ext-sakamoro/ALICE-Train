@@ -341,6 +341,12 @@ fn main() {
     let mut resume_start_step: usize = 0;
 
     // resume_state.json から step 復元
+    // 直前の run が resume 点より後で崩壊していたら起動時に知らせる (collapse_state.json は resume 点にしない)
+    if let Some(notice) =
+        alice_train::collapse_guard::collapse_notice(Path::new(&config.checkpoint_dir))
+    {
+        eprintln!("  ⚠ {notice}");
+    }
     let resume_path = format!("{}/resume_state.json", config.checkpoint_dir);
     if let Ok(json_str) = fs::read_to_string(&resume_path) {
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(&json_str) {
@@ -783,6 +789,11 @@ fn main() {
         let mut accumulated_grads: Vec<Option<Qwen35WeightGrads>> =
             (0..config.model.num_hidden_layers).map(|_| None).collect();
         let mut accum_count: usize = 0;
+        // 崩壊 guard: flush と step の両方の書き込みは判定を先に通す (collapse_guard)
+        let mut guard = alice_train::collapse_guard::Guard::new();
+        // 蓄積窓 (次の flush で勾配を適用する sample) の loss
+        let mut window_loss = 0.0f32;
+        let mut window_tokens = 0usize;
 
         // FakeQuantize バッファ — 事前確保してゼロアロケーション (preload mode 用)
         let mut fq_buffers: Vec<Qwen35LayerWeights> = if config.preload_all_layers {
@@ -883,6 +894,8 @@ fn main() {
                         let (loss, dl) = cross_entropy_loss(tl, target);
                         total_loss += loss;
                         token_count += 1;
+                        window_loss += loss;
+                        window_tokens += 1;
                         for (dst, &src) in d_logits_all[t * vocab_size..(t + 1) * vocab_size]
                             .iter_mut()
                             .zip(dl.iter())
@@ -987,49 +1000,66 @@ fn main() {
                     }
 
                     // gradient accumulation: 蓄積完了時に SGD を FP32 shadow weights に適用 (STE)
+                    // 窓の loss が崩壊なら適用しない (collapse_guard::commit_flush が判定を先に行う)
                     accum_count += 1;
                     if accum_count >= config.gradient_accumulation_steps {
-                        for i in 0..num_l {
-                            if let Some(ref mut g) = accumulated_grads[i] {
-                                let accum_scale = 1.0 / accum_count as f32;
-                                g.scale(accum_scale);
-                                g.clip_grad_norm(config.max_grad_norm);
+                        let window =
+                            alice_train::collapse_guard::window_mean(window_loss, window_tokens);
+                        window_loss = 0.0;
+                        window_tokens = 0;
+                        let apply_and_write = || {
+                            for i in 0..num_l {
+                                if let Some(ref mut g) = accumulated_grads[i] {
+                                    let accum_scale = 1.0 / accum_count as f32;
+                                    g.scale(accum_scale);
+                                    g.clip_grad_norm(config.max_grad_norm);
 
-                                // Layer 0: フリップ率計測 (STE の効果を可視化)
-                                if i == 0 {
-                                    // 更新前の Ternary 重み
-                                    let old_fq = layers[0].fake_quantize();
-                                    g.apply_sgd(&mut layers[0], lr, config.weight_decay);
-                                    // 更新後の Ternary 重み
-                                    let new_fq = layers[0].fake_quantize();
-                                    // in_proj_qkv でフリップ率を計算
-                                    if let (
-                                        Qwen35LayerWeights::DeltaNet(ref o),
-                                        Qwen35LayerWeights::DeltaNet(ref n),
-                                    ) = (&old_fq, &new_fq)
-                                    {
-                                        let flipped = o
-                                            .in_proj_qkv
-                                            .iter()
-                                            .zip(n.in_proj_qkv.iter())
-                                            .filter(|(&a, &b)| (a - b).abs() > 1e-5)
-                                            .count();
-                                        let total = o.in_proj_qkv.len();
-                                        let ratio = flipped as f64 / total as f64 * 100.0;
-                                        eprintln!(
-                                            "    [Layer 0 qkv] Ternary Flip: {:.4}% ({}/{})",
-                                            ratio, flipped, total
-                                        );
+                                    // Layer 0: フリップ率計測 (STE の効果を可視化)
+                                    if i == 0 {
+                                        // 更新前の Ternary 重み
+                                        let old_fq = layers[0].fake_quantize();
+                                        g.apply_sgd(&mut layers[0], lr, config.weight_decay);
+                                        // 更新後の Ternary 重み
+                                        let new_fq = layers[0].fake_quantize();
+                                        // in_proj_qkv でフリップ率を計算
+                                        if let (
+                                            Qwen35LayerWeights::DeltaNet(ref o),
+                                            Qwen35LayerWeights::DeltaNet(ref n),
+                                        ) = (&old_fq, &new_fq)
+                                        {
+                                            let flipped = o
+                                                .in_proj_qkv
+                                                .iter()
+                                                .zip(n.in_proj_qkv.iter())
+                                                .filter(|(&a, &b)| (a - b).abs() > 1e-5)
+                                                .count();
+                                            let total = o.in_proj_qkv.len();
+                                            let ratio = flipped as f64 / total as f64 * 100.0;
+                                            eprintln!(
+                                                "    [Layer 0 qkv] Ternary Flip: {:.4}% ({}/{})",
+                                                ratio, flipped, total
+                                            );
+                                        }
+                                    } else {
+                                        g.apply_sgd(&mut layers[i], lr, config.weight_decay);
                                     }
-                                } else {
-                                    g.apply_sgd(&mut layers[i], lr, config.weight_decay);
                                 }
                             }
-                        }
+                            Ok(())
+                        };
+                        let flushed = alice_train::collapse_guard::commit_flush(
+                            &mut guard,
+                            global_step,
+                            window,
+                            apply_and_write,
+                        );
                         for g in accumulated_grads.iter_mut() {
                             *g = None;
                         }
                         accum_count = 0;
+                        if matches!(flushed, Ok(Some(_))) {
+                            break; // 崩壊: 残りの sample を処理せず step の判定へ
+                        }
                     }
                     if profile {
                         let bwd_layers_ms = t_bwd_layers.elapsed().as_millis();
@@ -1117,6 +1147,8 @@ fn main() {
                         let (loss, dl) = cross_entropy_loss(tl, target);
                         total_loss += loss;
                         token_count += 1;
+                        window_loss += loss;
+                        window_tokens += 1;
                         for (dst, &src) in d_logits_all[t * vocab_size..(t + 1) * vocab_size]
                             .iter_mut()
                             .zip(dl.iter())
@@ -1193,41 +1225,63 @@ fn main() {
                     }
 
                     // gradient accumulation: 蓄積完了時に SGD 適用
+                    // 窓の loss が崩壊なら FP32 キャッシュに書かない (collapse_guard::commit_flush が判定を先に行う)
                     accum_count += 1;
                     if accum_count >= config.gradient_accumulation_steps {
-                        for i in 0..num_l {
-                            if let Some(ref mut g) = accumulated_grads[i] {
-                                let accum_scale = 1.0 / accum_count as f32;
-                                g.scale(accum_scale);
-                                g.clip_grad_norm(config.max_grad_norm);
+                        let window =
+                            alice_train::collapse_guard::window_mean(window_loss, window_tokens);
+                        window_loss = 0.0;
+                        window_tokens = 0;
+                        let apply_and_write = || {
+                            for i in 0..num_l {
+                                if let Some(ref mut g) = accumulated_grads[i] {
+                                    let accum_scale = 1.0 / accum_count as f32;
+                                    g.scale(accum_scale);
+                                    g.clip_grad_norm(config.max_grad_norm);
 
-                                // FP32 shadow weights を読み込み → SGD → 書き戻し (STE)
-                                let mut layer_w = alice_train::fp32_cache::load_layer_from_cache(
-                                    cache_base,
-                                    i,
-                                    &config.model,
-                                )
-                                .unwrap_or_else(|e| {
-                                    eprintln!("[ALICE-Train] SGD layer {i} 読み込み失敗: {e}");
-                                    std::process::exit(1);
-                                });
-                                g.apply_sgd(&mut layer_w, lr, config.weight_decay);
-                                alice_train::fp32_cache::save_layer_to_cache(
-                                    cache_base,
-                                    i,
-                                    &layer_w,
-                                    &config.model,
-                                )
-                                .unwrap_or_else(|e| {
-                                    eprintln!("[ALICE-Train] layer {i} 書き戻し失敗: {e}");
-                                });
+                                    // FP32 shadow weights を読み込み → SGD → 書き戻し (STE)
+                                    let mut layer_w =
+                                        alice_train::fp32_cache::load_layer_from_cache(
+                                            cache_base,
+                                            i,
+                                            &config.model,
+                                        )
+                                        .unwrap_or_else(
+                                            |e| {
+                                                eprintln!(
+                                                    "[ALICE-Train] SGD layer {i} 読み込み失敗: {e}"
+                                                );
+                                                std::process::exit(1);
+                                            },
+                                        );
+                                    g.apply_sgd(&mut layer_w, lr, config.weight_decay);
+                                    alice_train::fp32_cache::save_layer_to_cache(
+                                        cache_base,
+                                        i,
+                                        &layer_w,
+                                        &config.model,
+                                    )
+                                    .unwrap_or_else(|e| {
+                                        eprintln!("[ALICE-Train] layer {i} 書き戻し失敗: {e}");
+                                    });
+                                }
                             }
-                        }
+                            Ok(())
+                        };
+                        let flushed = alice_train::collapse_guard::commit_flush(
+                            &mut guard,
+                            global_step,
+                            window,
+                            apply_and_write,
+                        );
                         // リセット
                         for g in accumulated_grads.iter_mut() {
                             *g = None;
                         }
                         accum_count = 0;
+                        if matches!(flushed, Ok(Some(_))) {
+                            break; // 崩壊: 残りの sample を処理せず step の判定へ
+                        }
                     }
                 }
             }
@@ -1243,9 +1297,14 @@ fn main() {
             log.append(LogEntry::new(0, global_step, avg_loss, lr, 0.0));
 
             // ── 崩壊検知 (NaN/Inf/異常Loss/固定Loss) → 自動停止 ──
-            let is_collapsed = avg_loss.is_nan()
-                || avg_loss.is_infinite()
-                || (global_step > 200 && avg_loss > 15.0);
+            // 閾値は collapse_guard::loss_collapse の 1 箇所 (flush の判定と同じ関数)
+            if let Some(c) = alice_train::collapse_guard::loss_collapse(global_step, avg_loss) {
+                guard.trip(format!(
+                    "step {global_step}: {} (loss {avg_loss})",
+                    c.label()
+                ));
+            }
+            let is_collapsed = guard.tripped().is_some();
 
             // 固定Loss検知: 同じ値が5step以上続く = モデル崩壊
             if (avg_loss - stuck_loss_value).abs() < 1e-4 {
@@ -1257,28 +1316,30 @@ fn main() {
             let is_stuck = stuck_loss_count >= 5 && global_step > 200;
 
             if is_collapsed || is_stuck {
-                let reason = if avg_loss.is_nan() || avg_loss.is_infinite() {
-                    "NaN/Inf"
-                } else if is_stuck {
-                    "固定Loss (モデル崩壊)"
-                } else {
-                    "異常Loss上昇"
-                };
+                if is_stuck {
+                    guard.trip(format!("step {global_step}: 固定Loss (モデル崩壊)"));
+                }
+                let reason = guard
+                    .tripped()
+                    .unwrap_or("固定Loss (モデル崩壊)")
+                    .to_owned();
                 eprintln!("╔══════════════════════════════════════════════════════════╗");
                 eprintln!("║  *** 崩壊検知: {reason} — 学習を緊急停止 ***");
                 eprintln!("╚══════════════════════════════════════════════════════════╝");
                 eprintln!("  step: {global_step}, loss: {avg_loss:.4}, lr: {lr:.2e}");
-                eprintln!("  fp32_cacheは書き戻しません（崩壊前の重みを保全）");
+                eprintln!("  fp32_cache と resume_state.json は書き戻しません（崩壊した窓は flush 前に止めた）");
                 let log_path = format!("{}/train_log.csv", config.checkpoint_dir);
                 let _ = log.save_csv_to_file(&log_path);
-                let crash_json = format!(
-                    "{{\"step\":{},\"loss\":{:.6},\"lr\":{:.2e},\"status\":\"COLLAPSED\",\"reason\":\"{}\"}}",
-                    global_step, avg_loss, lr, reason
-                );
-                let _ = fs::write(
-                    format!("{}/resume_state.json", config.checkpoint_dir),
-                    &crash_json,
-                );
+                // 崩壊の記録は collapse_state.json、resume_state.json は最後の正常な step のまま
+                if let Err(e) = alice_train::collapse_guard::write_collapse_state(
+                    Path::new(&config.checkpoint_dir),
+                    global_step,
+                    avg_loss,
+                    lr,
+                    &reason,
+                ) {
+                    eprintln!("  collapse_state.json 書き込み失敗: {e}");
+                }
                 // 崩壊時: 全チェックポイント+FP32キャッシュをBoxに退避
                 let _ = std::process::Command::new("bash")
                     .arg("scripts/upload_box.sh")
@@ -1308,17 +1369,21 @@ fn main() {
                     eprintln!("║  *** 崩壊確定: Loss回復せず — 学習を自動停止 ***        ║");
                     eprintln!("╚══════════════════════════════════════════════════════════╝");
                     eprintln!("  step: {global_step}, loss: {avg_loss:.4}");
-                    eprintln!("  fp32_cacheは書き戻しません（崩壊前の重みを保全）");
+                    guard.trip(format!(
+                        "step {global_step}: Loss 上昇が回復せず (COLLAPSED_DIVERGED)"
+                    ));
                     let log_path = format!("{}/train_log.csv", config.checkpoint_dir);
                     let _ = log.save_csv_to_file(&log_path);
-                    let crash_json = format!(
-                        "{{\"step\":{},\"loss\":{:.6},\"lr\":{:.2e},\"status\":\"COLLAPSED_DIVERGED\"}}",
-                        global_step, avg_loss, lr
-                    );
-                    let _ = fs::write(
-                        format!("{}/resume_state.json", config.checkpoint_dir),
-                        &crash_json,
-                    );
+                    // 崩壊の記録は collapse_state.json、resume_state.json は最後の正常な step のまま
+                    if let Err(e) = alice_train::collapse_guard::write_collapse_state(
+                        Path::new(&config.checkpoint_dir),
+                        global_step,
+                        avg_loss,
+                        lr,
+                        guard.tripped().unwrap_or("COLLAPSED_DIVERGED"),
+                    ) {
+                        eprintln!("  collapse_state.json 書き込み失敗: {e}");
+                    }
                     // 崩壊時: 全チェックポイント+FP32キャッシュをBoxに退避
                     let _ = std::process::Command::new("bash")
                         .arg("scripts/upload_box.sh")
@@ -1329,13 +1394,16 @@ fn main() {
                 }
             }
 
-            // resume_state.json 保存 (毎ステップ — 再起動時に復元)
-            let resume_json = format!(
-                "{{\"step\":{},\"loss\":{:.6},\"lr\":{:.2e}}}",
-                global_step, avg_loss, lr
-            );
-            let resume_path = format!("{}/resume_state.json", config.checkpoint_dir);
-            let _ = fs::write(&resume_path, &resume_json);
+            // resume_state.json 保存 (毎ステップ — 再起動時に復元)、判定を先に通す (collapse_guard::commit_step)
+            if let Err(e) = alice_train::collapse_guard::commit_step(
+                &mut guard,
+                Path::new(&config.checkpoint_dir),
+                global_step,
+                avg_loss,
+                lr,
+            ) {
+                eprintln!("  resume_state.json 書き込み失敗: {e}");
+            }
 
             {
                 let elapsed = train_start.elapsed();
@@ -1471,7 +1539,11 @@ fn main() {
 
             // チェックポイント (2.5時間間隔、10世代保持)
             const CKPT_INTERVAL_SECS: u64 = 150 * 60;
-            if global_step > 0 && last_ckpt_time.elapsed().as_secs() >= CKPT_INTERVAL_SECS {
+            // 崩壊した run は書かない (guard が trip した時点で上で exit するので通常は届かない、二重の守り)
+            if global_step > 0
+                && guard.tripped().is_none()
+                && last_ckpt_time.elapsed().as_secs() >= CKPT_INTERVAL_SECS
+            {
                 // preloadモード: 更新済み重みをFP32キャッシュに書き戻し (resume用)
                 if config.preload_all_layers {
                     let cache_base = &config.checkpoint_dir;
@@ -1563,16 +1635,18 @@ fn main() {
             println!("━━━ Ternary エクスポート ━━━");
             let export_start = Instant::now();
 
-            // FP32キャッシュ最終書き戻し
-            let cache_base = &config.checkpoint_dir;
-            for li in 0..config.model.num_hidden_layers {
-                if let Err(e) = alice_train::fp32_cache::save_layer_to_cache(
-                    cache_base,
-                    li,
-                    &layers[li],
-                    &config.model,
-                ) {
-                    eprintln!("  レイヤー{li} キャッシュ書き戻し失敗: {e}");
+            // FP32キャッシュ最終書き戻し (崩壊した run は書かない、通常は上で exit するので届かない)
+            if guard.tripped().is_none() {
+                let cache_base = &config.checkpoint_dir;
+                for li in 0..config.model.num_hidden_layers {
+                    if let Err(e) = alice_train::fp32_cache::save_layer_to_cache(
+                        cache_base,
+                        li,
+                        &layers[li],
+                        &config.model,
+                    ) {
+                        eprintln!("  レイヤー{li} キャッシュ書き戻し失敗: {e}");
+                    }
                 }
             }
 
